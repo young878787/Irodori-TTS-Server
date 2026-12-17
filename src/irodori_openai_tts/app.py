@@ -8,7 +8,7 @@ import re
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any, Literal
@@ -213,6 +213,7 @@ def health() -> dict[str, Any]:
             "synthesis_wait_timeout": settings.synthesis_wait_timeout,
             "max_batch_size": settings.max_batch_size,
             "batch_wait_ms": settings.batch_wait_ms,
+            "stream_prefetch": settings.stream_prefetch,
         },
         "voices": {
             "dir": str(voices_dir),
@@ -896,56 +897,80 @@ def _stream_speech_response(
     response_format: str,
     request_started_at: float,
 ) -> StreamingResponse:
+    async def chunk_results(runtime: Any) -> AsyncIterator[SamplingResult]:
+        """The result of each chunk in order. With prefetching the next chunk is
+        synthesized while the caller encodes and sends the current one."""
+        chunk_requests = [replace(sampling_request, text=chunk) for chunk in chunks]
+        if settings.max_batch_size > 1 and settings.stream_prefetch != "off":
+            for index, chunk in enumerate(chunks):
+                logger.info(
+                    "speech stream chunk %d/%d queued: chars=%d prefetch=%s",
+                    index + 1,
+                    len(chunks),
+                    len(chunk),
+                    settings.stream_prefetch,
+                )
+            results = _get_synthesis_batcher().stream(
+                runtime, chunk_requests, batch_rest=settings.stream_prefetch == "batch"
+            )
+            async with aclosing(results):
+                try:
+                    async for result in results:
+                        yield result
+                except QueueTimeoutError as exc:
+                    raise _synthesis_queue_full_error() from exc
+            return
+        for index, (chunk, chunk_request) in enumerate(zip(chunks, chunk_requests, strict=True)):
+            logger.info(
+                "speech stream chunk %d/%d started: chars=%d",
+                index + 1,
+                len(chunks),
+                len(chunk),
+            )
+            if settings.max_batch_size > 1:
+                yield (await _synthesize_batched(runtime, [chunk_request]))[0]
+                continue
+            synthesis_semaphore = await _acquire_synthesis_slot()
+            try:
+                result = await _run_stream_blocking(_synthesize_once, runtime, chunk_request)
+            finally:
+                _release_synthesis_slot(synthesis_semaphore)
+            yield result
+
     async def events() -> AsyncIterator[str]:
         completed = 0
         try:
             runtime = await _run_blocking(runtime_manager.get)
-            for index, chunk in enumerate(chunks):
-                logger.info(
-                    "speech stream chunk %d/%d started: chars=%d",
-                    index + 1,
-                    len(chunks),
-                    len(chunk),
-                )
-                chunk_request = replace(sampling_request, text=chunk)
-                if settings.max_batch_size > 1:
-                    result = (await _synthesize_batched(runtime, [chunk_request]))[0]
-                else:
-                    synthesis_semaphore = await _acquire_synthesis_slot()
-                    try:
-                        result = await _run_stream_blocking(
-                            _synthesize_once,
-                            runtime,
-                            chunk_request,
-                        )
-                    finally:
-                        _release_synthesis_slot(synthesis_semaphore)
-                audio_bytes = await _run_stream_blocking(
-                    encode_audio,
-                    result.audio,
-                    result.sample_rate,
-                    response_format,
-                )
-                completed += 1
-                logger.info(
-                    "speech stream chunk %d/%d completed: audio_seconds=%.2f bytes=%d",
-                    index + 1,
-                    len(chunks),
-                    _audio_duration_seconds(result.audio, result.sample_rate),
-                    len(audio_bytes),
-                )
-                yield _sse_event(
-                    "audio_chunk",
-                    {
-                        "index": index,
-                        "text": chunk,
-                        "format": response_format,
-                        "media_type": CONTENT_TYPES[response_format],
-                        "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
-                        "seed": result.used_seed,
-                        "total_to_decode": result.total_to_decode,
-                    },
-                )
+            async with aclosing(chunk_results(runtime)) as results:
+                async for result in results:
+                    index = completed
+                    chunk = chunks[index]
+                    audio_bytes = await _run_stream_blocking(
+                        encode_audio,
+                        result.audio,
+                        result.sample_rate,
+                        response_format,
+                    )
+                    completed += 1
+                    logger.info(
+                        "speech stream chunk %d/%d completed: audio_seconds=%.2f bytes=%d",
+                        index + 1,
+                        len(chunks),
+                        _audio_duration_seconds(result.audio, result.sample_rate),
+                        len(audio_bytes),
+                    )
+                    yield _sse_event(
+                        "audio_chunk",
+                        {
+                            "index": index,
+                            "text": chunk,
+                            "format": response_format,
+                            "media_type": CONTENT_TYPES[response_format],
+                            "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+                            "seed": result.used_seed,
+                            "total_to_decode": result.total_to_decode,
+                        },
+                    )
         except RuntimeLoadTimeoutError as exc:
             yield _sse_error_event(str(exc), error_type="server_error", code="runtime_unavailable")
             return

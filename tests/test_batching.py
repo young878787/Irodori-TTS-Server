@@ -248,3 +248,75 @@ def test_submit_all_applies_the_queue_timeout_only_until_the_first_chunk_starts(
 
     assert results == [f"result:{text}" for text in texts]
     assert run_batch.batches == [["a", "b"], ["c", "d"], ["e", "f"]]
+
+
+def test_stream_queues_each_request_once_the_one_before_has_started():
+    run_batch = FakeRunBatch(delay=0.01)
+    batcher = make_batcher(run_batch)
+
+    async def main():
+        seen = []
+        results = batcher.stream(
+            RUNTIME, [SamplingRequest(text=text) for text in "abc"], batch_rest=False
+        )
+        async for result in results:
+            seen.append((result, len(run_batch.batches)))
+            # While the caller handles one result, the next request is synthesized.
+            await asyncio.sleep(0.05)
+        return seen
+
+    assert run(main()) == [("result:a", 2), ("result:b", 3), ("result:c", 3)]
+    assert run_batch.batches == [["a"], ["b"], ["c"]]
+
+
+def test_stream_with_batch_rest_batches_every_request_after_the_first():
+    run_batch = FakeRunBatch(delay=0.02)
+    batcher = make_batcher(run_batch, max_batch_size=3)
+
+    async def main():
+        results = batcher.stream(
+            RUNTIME, [SamplingRequest(text=text) for text in "abcde"], batch_rest=True
+        )
+        return [result async for result in results]
+
+    assert run(main()) == [f"result:{text}" for text in "abcde"]
+    assert run_batch.batches == [["a"], ["b", "c", "d"], ["e"]]
+
+
+def test_stream_closed_early_drops_the_requests_that_have_not_started():
+    run_batch = FakeRunBatch(delay=0.05)
+    batcher = make_batcher(run_batch, max_batch_size=2)
+
+    async def main():
+        results = batcher.stream(
+            RUNTIME, [SamplingRequest(text=text) for text in "abcde"], batch_rest=True
+        )
+        first = await anext(results)
+        await results.aclose()
+        pending = list(batcher._pending)
+        # Runs only after the worker has finished the started batch.
+        await batcher.submit(RUNTIME, SamplingRequest(text="after"))
+        return first, pending
+
+    assert run(main()) == ("result:a", [])
+    assert run_batch.batches == [["a"], ["b", "c"], ["after"]]
+
+
+def test_stream_applies_the_queue_timeout_to_the_first_request():
+    run_batch = BlockingRunBatch()
+    batcher = make_batcher(run_batch, wait_seconds=0, queue_timeout=0.05)
+
+    async def main():
+        busy = asyncio.create_task(batcher.submit(RUNTIME, SamplingRequest(text="busy")))
+        await run_batch.started.wait()
+        results = batcher.stream(
+            RUNTIME, [SamplingRequest(text=text) for text in "ab"], batch_rest=False
+        )
+        with pytest.raises(QueueTimeoutError):
+            await anext(results)
+        await results.aclose()
+        run_batch.release.set()
+        return await busy
+
+    assert run(main()) == "result:busy"
+    assert run_batch.batches == [["busy"]]

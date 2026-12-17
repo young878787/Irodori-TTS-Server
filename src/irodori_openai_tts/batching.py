@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -70,15 +70,55 @@ class SynthesisBatcher:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def stream(
+        self, runtime: Any, requests: list[SamplingRequest], *, batch_rest: bool
+    ) -> AsyncIterator[SamplingResult]:
+        """Yield the results of ``requests`` in order, queueing each later request early
+        so that it is computed while the caller handles the result before it.
+
+        A later request joins the queue once the request before it has started, so each
+        runs alone unless other callers' requests share its batch. With ``batch_rest``
+        every later request joins once the first has started, so they can share batches;
+        the first still runs without them. Only the first waits with the queue timeout.
+        Closing the iterator early drops the requests that have not started; started
+        ones finish and their results are dropped.
+        """
+        started = [asyncio.Event() for _ in requests]
+
+        async def run(index: int) -> SamplingResult:
+            if index > 0:
+                await started[0 if batch_rest else index - 1].wait()
+            item = self._enqueue(runtime, requests[index], started=started[index])
+            return await self._wait(item, self._queue_timeout if index == 0 else None)
+
+        tasks = [asyncio.create_task(run(index)) for index in range(len(requests))]
+        try:
+            for task in tasks:
+                yield await task
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def _submit(
         self, runtime: Any, request: SamplingRequest, queue_timeout: float | None
     ) -> SamplingResult:
+        return await self._wait(self._enqueue(runtime, request), queue_timeout)
+
+    def _enqueue(
+        self, runtime: Any, request: SamplingRequest, *, started: asyncio.Event | None = None
+    ) -> _Item:
         loop = asyncio.get_running_loop()
         item = _Item(runtime, request, batch_compatibility_key(request), loop.time())
+        if started is not None:
+            item.started = started
         self._pending.append(item)
         self._arrived.set()
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._work())
+        return item
+
+    async def _wait(self, item: _Item, queue_timeout: float | None) -> SamplingResult:
         try:
             await asyncio.wait_for(item.started.wait(), queue_timeout)
         except TimeoutError as exc:

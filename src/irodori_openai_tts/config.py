@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,10 @@ class Settings(BaseSettings):
     synthesis_wait_timeout: float = 300.0
     max_batch_size: int = 1
     batch_wait_ms: float = 20.0
+    # SSE with batching: "next" queues each chunk once the one before it has started, so
+    # it is synthesized while the previous chunk is sent; "batch" queues every later chunk
+    # once the first has started, so they share batches; "off" synthesizes one at a time.
+    stream_prefetch: Literal["off", "next", "batch"] = "next"
     empty_cache_interval: int = 10
 
     voices_dir: Path = Path("voices")

@@ -126,6 +126,7 @@ def test_health_reports_batching_settings(monkeypatch):
 
     assert body["runtime"]["max_batch_size"] == 4
     assert body["runtime"]["batch_wait_ms"] == 15.0
+    assert body["runtime"]["stream_prefetch"] == main.settings.stream_prefetch
 
 
 def test_models_lists_configured_model():
@@ -1349,6 +1350,40 @@ def test_speech_stream_format_sse_in_batch_mode_emits_each_chunk(monkeypatch):
     assert [data["text"] for _event, data in events[:2]] == ["一つ目です。", "二つ目の文です。"]
     assert events[2][1] == {"chunks": 2}
     assert runtime.batch_sizes == [1, 1]
+
+
+@pytest.mark.parametrize(
+    ("prefetch", "batch_sizes"), [("off", [1, 1, 1]), ("next", [1, 1, 1]), ("batch", [1, 2])]
+)
+def test_speech_stream_format_sse_prefetch_modes_emit_the_same_chunks(
+    monkeypatch, prefetch, batch_sizes
+):
+    runtime = FakeRuntime()
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=runtime))
+    monkeypatch.setattr(main.settings, "max_batch_size", 4)
+    monkeypatch.setattr(main.settings, "stream_prefetch", prefetch)
+
+    response = TestClient(main.app).post(
+        "/v1/audio/speech",
+        json={
+            "model": "irodori-tts",
+            "input": "一つ目です。二つ目の文です。三つ目。",
+            "voice": "none",
+            "stream_format": "sse",
+            "irodori": {"chunking_enabled": True, "chunk_min_chars": 1},
+        },
+    )
+
+    assert response.status_code == 200
+    events = sse_events(response.text)
+    assert [event for event, _data in events] == ["audio_chunk"] * 3 + ["done"]
+    assert [data["index"] for _event, data in events[:3]] == [0, 1, 2]
+    assert [data["text"] for _event, data in events[:3]] == [
+        "一つ目です。",
+        "二つ目の文です。",
+        "三つ目。",
+    ]
+    assert runtime.batch_sizes == batch_sizes
 
 
 def test_speech_stream_format_sse_in_batch_mode_returns_runtime_error_event(monkeypatch):
